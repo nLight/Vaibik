@@ -115,10 +115,16 @@ fn shared() -> &'static Mutex<Shared> {
     })
 }
 
-/// Nothing is being recorded, transcribed or checked: the approval gesture may act.
+/// Nothing is being recorded, transcribed or checked: the approval gesture may act. A
+/// finished button and sound check only keeps its result on screen.
 pub fn idle() -> bool {
     let guard = shared().lock().unwrap();
-    !guard.recording && guard.link.is_none() && PENDING.load(Ordering::SeqCst) == 0
+    !guard.recording && !link_active(guard.link.as_ref()) && PENDING.load(Ordering::SeqCst) == 0
+}
+
+/// The button and sound check is waiting for, or recording, a press.
+pub fn link_active(link: Option<&LinkCheck>) -> bool {
+    link.is_some_and(|link| link.stage != LinkStage::Done)
 }
 
 fn set_link(link: Option<LinkCheck>) {

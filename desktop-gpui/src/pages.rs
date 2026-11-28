@@ -376,11 +376,11 @@ fn general(snap: &Snapshot, this: &mut Universal, cx: &mut Context<Universal>) -
             .flex()
             .items_center()
             .gap(px(6.0))
-            .child(tab_button("lang-ru", "Русский", !english, &mut this.motion, cx, |this, _, _, cx| {
-                set_language(this, false, cx)
+            .child(tab_button("lang-ru", "Русский", !english, &mut this.motion, cx, |this, _, window, cx| {
+                set_language(this, false, window, cx)
             }))
-            .child(tab_button("lang-en", "English", english, &mut this.motion, cx, |this, _, _, cx| {
-                set_language(this, true, cx)
+            .child(tab_button("lang-en", "English", english, &mut this.motion, cx, |this, _, window, cx| {
+                set_language(this, true, window, cx)
             })),
     );
 
@@ -431,16 +431,17 @@ fn general(snap: &Snapshot, this: &mut Universal, cx: &mut Context<Universal>) -
     ])
 }
 
-fn set_language(this: &mut Universal, english: bool, cx: &mut Context<Universal>) {
+fn set_language(this: &mut Universal, english: bool, window: &mut Window, cx: &mut Context<Universal>) {
     if crate::i18n::english() == english {
         return;
     }
     if settings::update(|settings| settings.ui_language = if english { "en" } else { "ru" }.into()).is_ok() {
         crate::i18n::set_english(english);
         dictation::reset_status();
-        // The draft's placeholder is fixed when it is created; rebuild it in the new language.
-        this.draft = None;
-        this.last_transcript.clear();
+        // Only the placeholder changes: the draft keeps any edits made to it.
+        if let Some(draft) = &this.draft {
+            draft.update(cx, |state, cx| state.set_placeholder(t("Здесь появится текст диктовки…"), window, cx));
+        }
         cx.notify();
     }
 }
@@ -986,7 +987,7 @@ fn pairing_card(this: &mut Universal, window: &mut Window, cx: &mut Context<Univ
 fn pdm_card(snap: &Snapshot, this: &mut Universal, cx: &mut Context<Universal>) -> AnyElement {
     let stage = pdm::stage();
     let running = pdm::running();
-    let blocked = snap.recording || snap.busy || this.hardware.flashing || snap.link.is_some();
+    let blocked = snap.recording || snap.busy || this.hardware.flashing || dictation::link_active(snap.link.as_ref());
     let record = if running {
         let cancelling = stage == Some(pdm::Stage::Cancelling);
         action(

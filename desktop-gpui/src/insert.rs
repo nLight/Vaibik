@@ -71,6 +71,11 @@ pub fn insert(text: &str, target_pid: Option<i32>) -> Result<(), String> {
     let _ = child.wait();
     let parsed: Value = serde_json::from_str(reply.trim()).unwrap_or(Value::Null);
     if parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        // List the target under the submit key settings now, so its Enter/⌘Enter can be
+        // chosen before the first submit.
+        if let Some(app) = first.get("app") {
+            crate::apps::record(app);
+        }
         Ok(())
     } else {
         Err(parsed.get("error").and_then(Value::as_str).unwrap_or("Вставка не удалась.").into())
