@@ -114,6 +114,11 @@ struct Destination {
     let pane: TmuxPane?
     private let bundleIdentifier: String?
 
+    var appInfo: [String: String] {
+        ["bundleId": bundleIdentifier ?? "",
+         "name": NSRunningApplication(processIdentifier: pid)?.localizedName ?? ""]
+    }
+
     static func focused() throws -> Destination {
         let focusError = BridgeError("Focus the input field in the target app before holding PTT.")
         guard let app = NSWorkspace.shared.frontmostApplication,

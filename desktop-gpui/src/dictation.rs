@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::i18n::{t, tf};
 use crate::native::{self, Route, Shortcut};
-use crate::{audio, engine, hid, insert, sound};
+use crate::{audio, engine, hid, insert, settings, sound};
 
 pub enum Command {
     /// Keyboard F13 or the on-screen button: local recording only.
@@ -13,11 +14,50 @@ pub enum Command {
     PttDown,
     /// Transmitter button released; the byte is the firmware's end reason.
     PttUp(u8),
+    /// The separate submit button was pressed (vendor HID report 5).
+    Submit,
     CopyText(String),
     InsertText(String),
     SetInsertMode(bool),
     SetSound(bool),
     SetNative(bool),
+    /// Arm the button and sound check: the next PTT press records a test phrase from
+    /// the VibeMic input instead of dictating.
+    LinkCheckStart,
+    LinkCheckCancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStage {
+    /// Waiting for the PTT press.
+    Ready,
+    Recording,
+    Done,
+}
+
+#[derive(Clone)]
+pub struct LinkCheck {
+    pub stage: LinkStage,
+    /// Already in the interface language.
+    pub message: String,
+    /// Set once the check ends: whether press, release and audio all arrived.
+    pub success: Option<bool>,
+    pub release: Option<hid::Release>,
+    pub wav: Option<Arc<Vec<u8>>>,
+}
+
+#[derive(Clone)]
+pub struct SubmitEntry {
+    pub app: String,
+    pub key: String,
+}
+
+#[derive(Clone)]
+pub struct LogEntry {
+    pub at: String,
+    pub text: Option<String>,
+    pub native: Option<String>,
+    pub submit: Option<SubmitEntry>,
 }
 
 #[derive(Clone)]
@@ -29,6 +69,8 @@ pub struct Snapshot {
     pub insert_mode: bool,
     pub sound: bool,
     pub native: bool,
+    pub log: Vec<LogEntry>,
+    pub link: Option<LinkCheck>,
 }
 
 struct Shared {
@@ -38,6 +80,8 @@ struct Shared {
     insert_mode: bool,
     sound: bool,
     native: bool,
+    log: Vec<LogEntry>,
+    link: Option<LinkCheck>,
 }
 
 static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
@@ -51,36 +95,54 @@ const CLAUDE_RETRY_AFTER: Duration = Duration::from_millis(350);
 const CLAUDE_ABANDON_AFTER: Duration = Duration::from_millis(600);
 const END_HOST_TIMEOUT: u8 = 3;
 const END_RADIO_TIMEOUT: u8 = 2;
+// The check gives up when the press or the release does not arrive in time.
+const LINK_PRESS_WAIT: Duration = Duration::from_secs(20);
+const LINK_RELEASE_WAIT: Duration = Duration::from_secs(15);
 
 fn shared() -> &'static Mutex<Shared> {
     SHARED.get_or_init(|| {
+        let saved = settings::get();
         Mutex::new(Shared {
             status: initial_status(),
             transcript: String::new(),
             recording: false,
-            insert_mode: true,
-            sound: true,
-            native: initial_native(),
+            insert_mode: saved.insert_mode,
+            sound: saved.sound,
+            native: saved.native(),
+            log: Vec::new(),
+            link: None,
         })
     })
 }
 
+/// Nothing is being recorded, transcribed or checked: the approval gesture may act.
+pub fn idle() -> bool {
+    let guard = shared().lock().unwrap();
+    !guard.recording && guard.link.is_none() && PENDING.load(Ordering::SeqCst) == 0
+}
+
+fn set_link(link: Option<LinkCheck>) {
+    shared().lock().unwrap().link = link;
+}
+
+fn link_message(stage: LinkStage, message: String, success: Option<bool>) -> LinkCheck {
+    LinkCheck { stage, message, success, release: None, wav: None }
+}
+
 fn initial_status() -> String {
     if engine::model_installed() {
-        "Модель Parakeet установлена. Зажмите горячую клавишу или кнопку передатчика.".into()
+        t("Модель Parakeet установлена. Зажмите горячую клавишу или кнопку передатчика.")
     } else {
-        "Модель Parakeet не установлена.".into()
+        t("Модель Parakeet не установлена.")
     }
 }
 
-// Follow the companion's saved choice; with no saved settings, use the app's own dictation.
-fn initial_native() -> bool {
-    let path = engine::app_support().join("settings.json");
-    let Ok(text) = std::fs::read_to_string(path) else { return true };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return true };
-    ["codexDictationShortcut", "claudeDictationShortcut"]
-        .iter()
-        .any(|key| value.get(*key).and_then(serde_json::Value::as_bool).unwrap_or(false))
+/// The idle hint again, in the interface language (after a language switch).
+pub fn reset_status() {
+    let mut guard = shared().lock().unwrap();
+    if !guard.recording {
+        guard.status = initial_status();
+    }
 }
 
 fn set_status(text: impl Into<String>) {
@@ -97,6 +159,34 @@ fn cue(kind: &str) {
     }
 }
 
+// Session-only journal, newest last; the faceplate renders it in reverse.
+fn push_log(entry: LogEntry) {
+    let mut guard = shared().lock().unwrap();
+    guard.log.push(entry);
+    let overflow = guard.log.len().saturating_sub(200);
+    if overflow > 0 {
+        guard.log.drain(0..overflow);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn log_time() -> String {
+    use objc2_foundation::{NSDate, NSDateFormatter, NSLocale};
+    let formatter = NSDateFormatter::new();
+    formatter.setLocale(Some(&NSLocale::localeWithLocaleIdentifier(&objc2_foundation::NSString::from_str("en_US_POSIX"))));
+    formatter.setDateFormat(Some(&objc2_foundation::NSString::from_str("HH:mm:ss")));
+    formatter.stringFromDate(&NSDate::date()).to_string()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn log_time() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!("{:02}:{:02}:{:02}", secs / 3600 % 24, secs / 60 % 60, secs % 60)
+}
+
 pub fn snapshot() -> Snapshot {
     let guard = shared().lock().unwrap();
     Snapshot {
@@ -107,6 +197,8 @@ pub fn snapshot() -> Snapshot {
         insert_mode: guard.insert_mode,
         sound: guard.sound,
         native: guard.native,
+        log: guard.log.clone(),
+        link: guard.link.clone(),
     }
 }
 
@@ -150,10 +242,16 @@ enum Take {
 
 fn controller(rx: mpsc::Receiver<Command>) {
     let mut take: Option<Take> = None;
+    let mut link: Option<Link> = None;
+    let mut link_deadline: Option<Instant> = None;
     loop {
-        let deadline = match &take {
+        let claude = match &take {
             Some(Take::Native { check: Some((at, _)), .. }) => Some(*at),
             _ => None,
+        };
+        let deadline = match (claude, link_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         let command = match deadline {
             Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
@@ -167,9 +265,28 @@ fn controller(rx: mpsc::Receiver<Command>) {
             },
         };
         let Some(command) = command else {
+            if link_deadline.is_some_and(|at| Instant::now() >= at) {
+                let message = match link {
+                    Some(Link::Recording(_)) => "Отпускание PTT не получено. Отпустите кнопку и повторите проверку.",
+                    _ => "Нажатие PTT не получено. Проверьте питание передатчика и кнопку.",
+                };
+                link = None;
+                link_deadline = None;
+                set_link(Some(link_message(LinkStage::Done, t(message), Some(false))));
+            }
             check_claude(&mut take);
             continue;
         };
+        // While the button and sound check is armed, the PTT belongs to it.
+        if link.is_some() {
+            match command {
+                Command::PttDown | Command::PttUp(_) | Command::LinkCheckCancel => {
+                    link_step(command, &mut link, &mut link_deadline);
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match &command {
             Command::Toggle => trace("F13: переключение записи"),
             Command::PttUp(reason) => trace(format!("PTT: отпущено, причина {reason}")),
@@ -192,11 +309,18 @@ fn controller(rx: mpsc::Receiver<Command>) {
                 Some(Take::Native { .. }) => stop_native(&mut take, reason),
                 _ => {}
             },
+            Command::Submit => {
+                if take.is_none() && PENDING.load(Ordering::SeqCst) == 0 {
+                    submit();
+                } else {
+                    trace("кнопка ввода: занято, пропуск");
+                }
+            }
             Command::CopyText(text) => {
                 if !text.trim().is_empty() {
                     set_status(match insert::write_clipboard(&text) {
-                        Ok(()) => "Скопировано в буфер обмена.".to_string(),
-                        Err(error) => format!("Буфер обмена: {error}"),
+                        Ok(()) => t("Скопировано в буфер обмена."),
+                        Err(error) => tf("Буфер обмена: {0}", &[&t(&error)]),
                     });
                 }
             }
@@ -204,19 +328,150 @@ fn controller(rx: mpsc::Receiver<Command>) {
                 if !text.trim().is_empty() {
                     let target = insert::frontmost_pid().filter(|pid| Some(*pid) != current_pid());
                     set_status(match insert::insert(&text, target) {
-                        Ok(()) => "Вставлено в активное поле.".to_string(),
-                        Err(error) => format!("Вставка: {error}"),
+                        Ok(()) => t("Вставлено в активное поле."),
+                        Err(error) => tf("Вставка: {0}", &[&t(&error)]),
                     });
                 }
             }
-            Command::SetInsertMode(value) => shared().lock().unwrap().insert_mode = value,
-            Command::SetSound(value) => shared().lock().unwrap().sound = value,
+            Command::SetInsertMode(value) => {
+                shared().lock().unwrap().insert_mode = value;
+                save(|settings| settings.insert_mode = value);
+            }
+            Command::SetSound(value) => {
+                shared().lock().unwrap().sound = value;
+                save(|settings| settings.sound = value);
+            }
             Command::SetNative(value) => {
                 shared().lock().unwrap().native = value;
+                save(|settings| settings.set_native(value));
                 if value {
                     std::thread::spawn(native::warm);
                 }
             }
+            Command::LinkCheckStart => {
+                if take.is_none() && link.is_none() {
+                    link = Some(Link::Ready);
+                    link_deadline = Some(Instant::now() + LINK_PRESS_WAIT);
+                    set_link(Some(link_message(
+                        LinkStage::Ready,
+                        t("Зажмите PTT на передатчике и произнесите короткую фразу."),
+                        None,
+                    )));
+                }
+            }
+            Command::LinkCheckCancel => set_link(None),
+        }
+    }
+}
+
+fn save(change: impl FnOnce(&mut settings::Settings)) {
+    if let Err(error) = settings::update(change) {
+        trace(format!("настройки не сохранены: {error}"));
+    }
+}
+
+enum Link {
+    Ready,
+    Recording(audio::Recorder),
+}
+
+fn link_end_message(end: u8) -> Option<&'static str> {
+    match end {
+        2 => Some("Связь с передатчиком прервалась."),
+        3 => Some("Донгл не дождался открытия аудиовхода."),
+        4 => Some("Поток USB-аудио остановился."),
+        5 => Some("Проверку прервало новое нажатие PTT."),
+        _ => None,
+    }
+}
+
+fn link_step(command: Command, link: &mut Option<Link>, deadline: &mut Option<Instant>) {
+    match (command, link.take()) {
+        (Command::LinkCheckCancel, Some(Link::Recording(recorder))) => {
+            let _ = recorder.stop();
+            *deadline = None;
+            set_link(None);
+        }
+        (Command::LinkCheckCancel, _) => {
+            *deadline = None;
+            set_link(None);
+        }
+        (Command::PttDown, Some(Link::Ready)) => match audio::Recorder::start_vibemic(hid::wired()) {
+            Ok(recorder) => {
+                trace(format!("проверка связи: запись с «{}»", recorder.device()));
+                *link = Some(Link::Recording(recorder));
+                *deadline = Some(Instant::now() + LINK_RELEASE_WAIT);
+                set_link(Some(link_message(
+                    LinkStage::Recording,
+                    t("PTT нажат. Говорите, затем отпустите кнопку."),
+                    None,
+                )));
+            }
+            Err(error) => {
+                *deadline = None;
+                set_link(Some(link_message(LinkStage::Done, t(&error), Some(false))));
+            }
+        },
+        (Command::PttUp(_), Some(Link::Recording(recorder))) => {
+            *deadline = None;
+            let release = hid::last_release();
+            let interruption = release.and_then(|release| link_end_message(release.end)).map(t);
+            let recorded = recorder.stop();
+            let silent = recorded.as_ref().map(|wav| is_silent(wav)).unwrap_or(false);
+            let (message, success) = match (&recorded, &interruption) {
+                (Ok(_), Some(reason)) => (tf("{0} Прослушайте сохранённую часть записи.", &[reason]), false),
+                (Ok(_), None) if silent => (t("В записи тишина. Проверьте питание и проводку PDM."), false),
+                (Ok(_), None) => (t("Нажатие и отпускание PTT получены. Прослушайте запись."), true),
+                (Err(error), _) => (tf("PTT нажат и отпущен. {0}", &[&t(error)]), false),
+            };
+            set_link(Some(LinkCheck {
+                stage: LinkStage::Done,
+                message,
+                success: Some(success),
+                release,
+                wav: recorded.ok().map(Arc::new),
+            }));
+        }
+        // Another press while recording, or a release before any press: keep waiting.
+        (_, state) => *link = state,
+    }
+}
+
+/// No sample above -60 dBFS: the transmitter sent silence.
+fn is_silent(wav: &[u8]) -> bool {
+    wav.get(44..)
+        .map(|pcm| {
+            pcm.chunks_exact(2)
+                .all(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs() < 33)
+        })
+        .unwrap_or(true)
+}
+
+fn submit() {
+    trace("кнопка ввода: отправка");
+    match insert::submit() {
+        Ok(reply) => {
+            let raw = reply.get("key").and_then(serde_json::Value::as_str).unwrap_or("enter");
+            let key = if raw == "cmdEnter" { "⌘Enter" } else { "Enter" };
+            let app = reply.get("app").and_then(|app| app.get("name")).and_then(serde_json::Value::as_str).unwrap_or("");
+            trace(format!("ввод: {key} · {app}"));
+            push_log(LogEntry {
+                at: log_time(),
+                text: None,
+                native: None,
+                submit: Some(SubmitEntry { app: app.to_string(), key: raw.to_string() }),
+            });
+            set_status(if app.is_empty() {
+                tf("Отправлено: {0}.", &[&key])
+            } else {
+                tf("Отправлено: {0} · {1}.", &[&key, &app])
+            });
+            cue("done");
+        }
+        Err(error) => {
+            trace(format!("ввод не удался: {error}"));
+            set_status(tf("Ввод: {0}", &[&t(&error)]));
+            cue("error");
         }
     }
 }
@@ -240,7 +495,7 @@ fn begin_hardware(take: &mut Option<Take>) {
 }
 
 fn start_native(route: Route) -> Option<Take> {
-    let app = if route.app.is_empty() { "приложении".to_string() } else { route.app.clone() };
+    let app = if route.app.is_empty() { t("приложении") } else { route.app.clone() };
     let check = match route.shortcut {
         Shortcut::Codex => {
             let sent = hid::send_feature(1);
@@ -260,7 +515,8 @@ fn start_native(route: Route) -> Option<Take> {
         Shortcut::None => None,
     };
     set_recording(true);
-    set_status(format!("Диктовка в {app}… отпустите кнопку, чтобы закончить."));
+    push_log(LogEntry { at: log_time(), text: None, native: Some(app.clone()), submit: None });
+    set_status(tf("Диктовка в {0}… отпустите кнопку, чтобы закончить.", &[&app]));
     cue("start");
     Some(Take::Native { route, check })
 }
@@ -281,7 +537,7 @@ fn check_claude(take: &mut Option<Take>) {
         set_recording(false);
         begin_local(take, true);
         if take.is_some() {
-            set_status("Claude не включил диктовку — записываю сам.");
+            set_status(t("Claude не включил диктовку — записываю сам."));
         }
     }
 }
@@ -293,11 +549,11 @@ fn stop_native(take: &mut Option<Take>, reason: u8) {
     if route.shortcut != Shortcut::Codex {
         native::finish(route.session, false);
     }
-    let app = if route.app.is_empty() { "приложение".to_string() } else { route.app };
+    let app = if route.app.is_empty() { t("приложение") } else { route.app };
     set_status(match reason {
-        END_HOST_TIMEOUT => format!("{app} не открыл микрофон VibeMic — выберите его входом в настройках {app}."),
-        END_RADIO_TIMEOUT => "Связь с передатчиком прервалась — фраза могла обрезаться.".to_string(),
-        _ => format!("Готово: {app} распознаёт сам."),
+        END_HOST_TIMEOUT => tf("{0} не открыл микрофон VibeMic — выберите его входом в настройках {1}.", &[&app, &app]),
+        END_RADIO_TIMEOUT => t("Связь с передатчиком прервалась — фраза могла обрезаться."),
+        _ => tf("Готово: {0} распознаёт сам.", &[&app]),
     });
 }
 
@@ -313,11 +569,11 @@ fn begin_local(take: &mut Option<Take>, hardware: bool) {
         Ok(recorder) => {
             *take = Some(Take::Local { recorder, target_pid, hardware });
             set_recording(true);
-            set_status("Идёт запись… отпустите, чтобы распознать.");
+            set_status(t("Идёт запись… отпустите, чтобы распознать."));
             cue("start");
         }
         Err(error) => {
-            set_status(format!("Не удалось начать запись: {error}"));
+            set_status(tf("Не удалось начать запись: {0}", &[&t(&error)]));
             cue("error");
         }
     }
@@ -337,12 +593,12 @@ fn stop_local(take: &mut Option<Take>) {
             let insert_mode = shared().lock().unwrap().insert_mode;
             let Some(jobs) = JOBS.get() else { return };
             PENDING.fetch_add(1, Ordering::SeqCst);
-            set_status("Распознавание Parakeet…");
+            set_status(t("Распознавание Parakeet…"));
             if jobs.send(Job { wav, target_pid, insert_mode }).is_err() {
                 PENDING.fetch_sub(1, Ordering::SeqCst);
             }
         }
-        Err(error) => set_status(format!("Запись не удалась: {error}")),
+        Err(error) => set_status(tf("Запись не удалась: {0}", &[&t(&error)])),
     }
 }
 
@@ -363,21 +619,22 @@ fn finish(job: Job) {
         Err(error) => format!("ошибка распознавания: {error}"),
     });
     let (transcript, status, ok) = match result {
-        Ok(text) if text.is_empty() => (None, "Речь не распознана.".to_string(), false),
+        Ok(text) if text.is_empty() => (None, t("Речь не распознана."), false),
         Ok(text) => {
-            let mut message = match insert::write_clipboard(&text) {
-                Ok(()) => "Скопировано в буфер обмена.".to_string(),
-                Err(error) => format!("Буфер обмена: {error}."),
+            let copied = insert::write_clipboard(&text).map_err(|error| t(&error));
+            let inserted = job.insert_mode.then(|| insert::insert(&text, job.target_pid).map_err(|error| t(&error)));
+            let message = match (copied, inserted) {
+                (Ok(()), None) => t("Скопировано в буфер обмена."),
+                (Ok(()), Some(Ok(()))) => t("Скопировано в буфер обмена. Вставлено в активное поле."),
+                (Ok(()), Some(Err(error))) => tf("Скопировано в буфер обмена. Вставка: {0}.", &[&error]),
+                (Err(error), None) => tf("Буфер обмена: {0}.", &[&error]),
+                (Err(error), Some(Ok(()))) => tf("Буфер обмена: {0}. Вставлено в активное поле.", &[&error]),
+                (Err(copy), Some(Err(paste))) => tf("Буфер обмена: {0}. Вставка: {1}.", &[&copy, &paste]),
             };
-            if job.insert_mode {
-                match insert::insert(&text, job.target_pid) {
-                    Ok(()) => message.push_str(" Вставлено в активное поле."),
-                    Err(error) => message.push_str(&format!(" Вставка: {error}.")),
-                }
-            }
+            push_log(LogEntry { at: log_time(), text: Some(text.clone()), native: None, submit: None });
             (Some(text), message, true)
         }
-        Err(error) => (None, format!("Ошибка распознавания: {error}"), false),
+        Err(error) => (None, tf("Ошибка распознавания: {0}", &[&t(&error)]), false),
     };
     {
         let mut guard = shared().lock().unwrap();

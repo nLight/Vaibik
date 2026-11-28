@@ -28,6 +28,7 @@ private func claudeShortcutUsage() -> Int? {
 private struct NativeRecording {
     let id: Int
     let app: String
+    let bundle: String
     let pid: pid_t
     let window: AXUIElement
     let title: String?
@@ -61,7 +62,7 @@ private struct NativeRecording {
         if isClaude && claudeShortcut {
             let window = axElement(element, kAXFocusedWindowAttribute) ?? element
             let field = axElement(element, kAXFocusedUIElementAttribute) ?? element
-            return NativeRecording(id: id, app: application.localizedName ?? "Claude",
+            return NativeRecording(id: id, app: application.localizedName ?? "Claude", bundle: bundle,
                 pid: application.processIdentifier, window: window,
                 title: attribute(window, kAXTitleAttribute) as? String, field: field, composer: field,
                 started: ProcessInfo.processInfo.systemUptime, usesClaudeShortcut: true, isClaude: true)
@@ -83,7 +84,7 @@ private struct NativeRecording {
             if let button = button(in: composer, labels: labels) {
                 guard NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else { return nil }
                 guard useShortcut || AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { return nil }
-                return NativeRecording(id: id, app: application.localizedName ?? "Codex",
+                return NativeRecording(id: id, app: application.localizedName ?? "Codex", bundle: bundle,
                     pid: application.processIdentifier, window: window,
                     title: attribute(window, kAXTitleAttribute) as? String, field: field, composer: composer,
                     started: ProcessInfo.processInfo.systemUptime, usesClaudeShortcut: useShortcut, isClaude: isClaude)
@@ -194,13 +195,15 @@ final class NativeDictation {
                application.bundleIdentifier == "com.openai.codex", ApprovalTarget.supports(application),
                NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier {
                 reply(["id": id, "ok": true, "native": true, "shortcut": "codex",
-                       "app": application.localizedName ?? ""])
+                       "app": application.localizedName ?? "",
+                       "bundleId": application.bundleIdentifier ?? ""])
                 return
             }
             prime()
             recording = NativeRecording.begin(id: id, claudeShortcut: useClaudeShortcut)
             let claude = recording?.usesClaudeShortcut == true
             reply(["id": id, "ok": true, "native": recording != nil, "app": recording?.app ?? "",
+                   "bundleId": recording?.bundle ?? "",
                    "shortcut": claude ? "claude" : "", "usage": claude ? (claudeShortcutUsage() ?? 0) : 0])
         case "claude-retry", "claude-abandon":
             guard let current = recording, request["session"] as? Int == current.id else {

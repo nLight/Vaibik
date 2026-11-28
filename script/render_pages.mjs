@@ -5,8 +5,6 @@ const releasesUrl = 'https://github.com/nLight/Vaibik/releases';
 const assetSuffixes = new Map([
   ['mac-arm64', 'arm64.dmg'],
   ['mac-x64', 'x64.dmg'],
-  ['linux-deb', 'linux-x64.deb'],
-  ['linux-appimage', 'linux-x64.AppImage'],
 ]);
 
 const releases = JSON.parse(readFileSync(releasesPath, 'utf8')).flat()

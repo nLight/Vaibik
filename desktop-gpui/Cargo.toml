@@ -15,16 +15,33 @@ uuid = { version = "1", features = ["v4"] }
 cpal = "0.15"
 arboard = "3"
 hidapi = "2"
+libc = "0.2"
+regex = "1"
+serialport = { version = "4", default-features = false }
+sys-locale = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-graphics = "0.24"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSPasteboard", "NSWorkspace", "NSRunningApplication"] }
-objc2-foundation = { version = "0.3", features = ["NSString", "NSArray"] }
+objc2-app-kit = { version = "0.3", features = ["NSAccessibility", "NSApplication", "NSImage", "NSPasteboard", "NSResponder", "NSWorkspace", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSData", "NSDate", "NSDateFormatter", "NSLocale"] }
 
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# Local gpui fork (see vendor/, changes marked "vibemic fork"):
+# - spread shadows grow corner radii; blurred shadows use 16 gaussian samples, not 4;
+# - inset shadows sit in the padding box (CSS), not under the border;
+# - gradients: up to 4 stops, radial_gradient(), CSS angle geometry, ±1 LSB dither;
+# - glyphs are not dilated, matching WebKit's -webkit-font-smoothing: antialiased;
+# - a scroll gesture latches to one scroll container, as in WebKit: nested areas no
+#   longer scroll together, and the inner one does not hand the rest to the outer.
+# The Background layout change is mirrored in gpui-pre-apple/vendor/gpui (shader header)
+# and only the Metal shaders know about it, so this fork is macOS-only.
+[patch.crates-io]
+gpui-pre = { path = "../vendor/gpui-pre" }
+gpui-pre-apple = { path = "../vendor/gpui-pre-apple" }

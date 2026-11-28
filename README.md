@@ -38,9 +38,9 @@ D1–D3 refer to nice!nano, face up, USB at the top. Use the regulated **3.3 V**
 
 ## Install and use
 
-Download from [Releases](https://github.com/nLight/Vaibik/releases). macOS requires **13.3+** (Apple Silicon or Intel); Linux packages target **x64 with AVX2**. Windows work is deferred.
+Download from [Releases](https://github.com/nLight/Vaibik/releases). VibeMic runs on macOS **13.3+** (Apple Silicon or Intel). Linux and Windows builds are not available.
 
-The macOS beta is Developer ID signed; **Apple notarization is pending**. The Linux DEB and extracted AppImage were exercised in Debian x64; native AppImage/FUSE launch remains unverified. Speech models download on first use and then run locally. Claude/Codex keep their own account and network requirements.
+The macOS beta is Developer ID signed; **Apple notarization is pending**. Speech models download on first use and then run locally. Claude/Codex keep their own account and network requirements.
 
 **Wired use.** Flash the **Transmitter** image and connect that board directly with a USB data cable. Choose **VibeMic automatically** in Transcription for automatic input selection, or select **PTT Dictation Mic (USB)** in the app that will record audio. The transmitter switches to USB when the computer configures its USB interface. On battery or power-only USB it uses the radio. Switching applies to the next press. If the cable is unplugged during a wired take and the transmitter stays powered by its battery, press again to start a wireless take. The wired path is ready for bench testing.
 
@@ -54,15 +54,13 @@ On macOS, grant Accessibility access with **Settings → General → Window acce
 
 With the updated transmitter, dongle and macOS companion, **two short taps** send the draft from the focused input field in the Codex, Claude or ChatGPT desktop app. Wait for transcription and insertion to finish, review the text, then tap PTT twice. VibeMic checks that the same nonempty editor and text remain focused between the taps. Hold PTT for dictation.
 
-**Settings → General → Dictation mode** offers **Parakeet in every app** and **Automatic by app**. In automatic mode, physical PTT presses an available built-in Dictate button next to the focused Codex/Claude editor, and release stops dictation without sending. When no supported control is available, VibeMic uses local Parakeet and inserts the text at the cursor in the focused app. This includes terminal and browser sessions. Built-in dictation uses the microphone selected in that app or macOS and follows that app’s data processing policy. Choose the PTT microphone there. Two short taps send the finished text in a supported desktop editor after transcription completes. The on-screen PTT button always tests local Parakeet.
+**Settings → General → Codex and Claude** switches between **VibeMic recording** (Parakeet in every app) and **Their built-in dictation**. With built-in dictation, physical PTT presses an available built-in Dictate button next to the focused Codex/Claude editor, and release stops dictation without sending. When no supported control is available, VibeMic uses local Parakeet and inserts the text at the cursor in the focused app. This includes terminal and browser sessions. Built-in dictation uses the microphone selected in that app or macOS and follows that app’s data processing policy. Choose the PTT microphone there. Two short taps send the finished text in a supported desktop editor after transcription completes. The on-screen PTT button always tests local Parakeet.
 
-For the Codex desktop shortcut, update the firmware on the USB-connected board and enable **Start Codex dictation with ⌃⌥⇧F13** in VibeMic. Open the **Dictation shortcut** editor in Codex, then hold and release PTT to bind **Control + Option + Shift + F13**. The USB keyboard sends the same function key across keyboard layouts.
+For the Codex desktop shortcut, update the firmware on the USB-connected board and turn on **Their built-in dictation** in VibeMic. Open the **Dictation shortcut** editor in Codex, then hold and release PTT to bind **Control + Option + Shift + F13**. The USB keyboard sends the same function key across keyboard layouts.
 
-For Claude Desktop, update the firmware on the USB-connected board and enable **Start Claude dictation with ⌘D** in VibeMic. In Claude, go to **Settings → Desktop app → Dictation shortcut** and select **Command+D**. Right-click the composer microphone and select **PTT Dictation Mic** for the dongle or **PTT Dictation Mic (USB)** for direct USB.
+For Claude Desktop, update the firmware on the USB-connected board and turn on **Their built-in dictation** in VibeMic. In Claude, go to **Settings → Desktop app → Dictation shortcut** and select **Command+D**. Right-click the composer microphone and select **PTT Dictation Mic** for the dongle or **PTT Dictation Mic (USB)** for direct USB.
 
 Parakeet uses the official [NVIDIA v3 model](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), pinned by revision and SHA-256, with 25-language automatic detection. No Python environment is needed. Existing Whisper files are preserved but are no longer used.
-
-On Linux the DEB installs the USB udev rule. Reconnect the board afterwards. AppImage users can use **Settings → Hardware → Allow USB** with `pkexec`. The app reports missing/outdated rules and supports the dongle HID and probe CDC devices.
 
 **Transmitter battery.** The battery indicator below the draft updates every five seconds while idle, over radio through an updated dongle or directly by USB. On a confirmed nice!nano v2, choose **Settings → Hardware → Board role → Transmitter · nice!nano v2** to enable internal VDDH/5 measurement. The standard transmitter image leaves charge unknown on boards with an unverified power circuit. Percentage is an approximate single-cell LiPo voltage estimate. USB power is shown separately and does not establish charge percentage or charging state. Data older than 30 seconds becomes unknown. Verify SuperMini hardware independently of its bootloader label.
 
@@ -86,24 +84,17 @@ Install the pinned Nordic SDK/toolchain and run firmware builds inside its envir
 
 ```sh
 VIBEMIC_NCS_WORKSPACE=/path/to/ncs ./script/build_firmware.sh
-npm --prefix desktop ci
 ./script/build_and_run.sh
 ```
 
 The default firmware script produces eight UF2 images for desktop packaging: transmitter, battery-enabled transmitter, dongle, and PDM Probe, each for S140 v6 and v7. Use `./script/build_firmware.sh --mic-probe` to rebuild only probe images.
 
-Desktop builds need Node.js 22+, npm, a stable Rust toolchain (rustup), CMake and a C/C++ toolchain; macOS also needs Xcode Command Line Tools. The companion is a Tauri 2 app: a Rust backend plus a retina, DPR-aware web UI in `desktop/ui`. `script/prepare_desktop.mjs` downloads a pinned, checksum-verified [NVIDIA NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) runtime and bundles the firmware. Apple Silicon uses Metal; Intel uses the CPU runtime. Set `VIBEMIC_NEMO_RUNTIME` to a pre-extracted runtime root for an offline build.
+Desktop builds need macOS with Xcode Command Line Tools, a stable Rust toolchain (rustup) and Node.js 22+ for the staging script. The app in `desktop-gpui/` is native Rust on [GPUI](https://gpui.rs) through GPUI Kit, with a local GPUI fork in `vendor/` (changes are listed in `desktop-gpui/Cargo.toml`). `script/prepare_desktop.mjs` downloads a pinned, checksum-verified [NVIDIA NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) runtime and bundles the firmware. Apple Silicon uses Metal; Intel uses the CPU runtime. Set `VIBEMIC_NEMO_RUNTIME` to a pre-extracted runtime root for an offline build.
 
 ```sh
-# macOS: local ad-hoc DMGs, or Developer ID signed DMGs
+# Local ad-hoc DMGs, or Developer ID signed DMGs
 ./script/package_macos.sh both
 ./script/package_macos.sh --signed both
-
-# Linux x64, from Docker on a supported host
-mkdir -p build/source-release/linux
-docker run --rm --platform linux/amd64 \
-  -v "$PWD:/source:ro" -v "$PWD/build/source-release/linux:/output" \
-  node:22-bookworm bash /source/script/container_linux.sh
 ```
 
 Signed DMGs go to `build/source-release/macos-signed/`. A distribution build additionally needs notarization credentials: either your own exact `notarytool` profile name, or an App Store Connect API key triple:
@@ -117,17 +108,16 @@ VIBEMIC_MAC_NOTARY_KEY=/path/AuthKey.p8 VIBEMIC_MAC_NOTARY_KEY_ID=KEYID \
 The script verifies bundle versions, architectures, executable signatures and all bundled UF2 files. It checks Apple acceptance, stapling and Gatekeeper in distribution mode. Never commit signing keys, models or firmware backups.
 
 ```sh
-npm --prefix desktop test
-cargo test --manifest-path desktop/src-tauri/Cargo.toml
+cargo test --manifest-path desktop-gpui/Cargo.toml
+node --test tools/*.test.mjs
 ./tools/test-host.sh
-./script/build_and_run.sh --fixture
 ```
 
-The fixture uses isolated sample data and exercises UI states without flashing physical boards. For acoustic checks, `tools/capture_mic.py` records WAV from PDM Probe (requires `pyserial`).
+For acoustic checks, `tools/capture_mic.py` records WAV from PDM Probe (requires `pyserial`).
 
 ### GitHub Actions
 
-Each push to `main` deploys `site/` to GitHub Pages and runs **Build Vaibik**. Download the UF2 and macOS DMG artifacts from that run. A tag matching the version in `desktop/package.json` (for example, `v0.1.35`) publishes a GitHub prerelease with both DMGs and the six dongle/transmitter UF2 images.
+Each push to `main` deploys `site/` to GitHub Pages and runs **Build Vaibik**. Download the UF2 and macOS DMG artifacts from that run. A tag matching the version in `desktop-gpui/Cargo.toml` (for example, `v0.1.35`) publishes a GitHub prerelease with both DMGs and the six dongle/transmitter UF2 images.
 
 CI uses ad hoc app signing by default. To sign tagged macOS builds with Developer ID, configure the Actions secrets `MACOS_CERTIFICATE_P12` (a base64-encoded Developer ID Application PKCS#12) and `MACOS_CERTIFICATE_PASSWORD`. Apple notarization is a separate step.
 
@@ -138,7 +128,8 @@ firmware/common/       packet codec, ESB configuration, playout buffer
 firmware/transmitter/  PDM, GPIO, pre-roll, ESB TX, USB PDM Probe
 firmware/receiver/     ESB RX, USB Audio + HID, connection watchdog
 host/                  native desktop insertion helpers and legacy bridge
-desktop/              Tauri 2 companion: Rust backend, retina web UI, EN/RU, tests
+desktop-gpui/          VibeMic desktop app (GPUI, Rust): dictation, flashing, EN/RU, tests
+vendor/                local GPUI fork used by the desktop app
 script/                firmware, packaging and isolated UI review
 site/                  buildless bilingual GitHub Pages site and assembly assets
 ```

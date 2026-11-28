@@ -76,3 +76,65 @@ pub fn insert(text: &str, target_pid: Option<i32>) -> Result<(), String> {
         Err(parsed.get("error").and_then(Value::as_str).unwrap_or("Вставка не удалась.").into())
     }
 }
+
+#[cfg(target_os = "macos")]
+pub fn submit() -> Result<Value, String> {
+    let helper = engine::helper().ok_or("Системный мост недоступен.")?;
+    let mut child = Command::new(&helper)
+        .arg("--submit")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let result = (|| -> Result<Value, String> {
+        let mut stdin = child.stdin.take().ok_or("Нет stdin моста.")?;
+        let stdout = child.stdout.take().ok_or("Нет stdout моста.")?;
+        let payload = serde_json::to_string(&crate::apps::payload()).map_err(|error| error.to_string())? + "\n";
+        stdin.write_all(payload.as_bytes()).and_then(|_| stdin.flush()).map_err(|error| error.to_string())?;
+        drop(stdin);
+        let mut reply = String::new();
+        BufReader::new(stdout).read_line(&mut reply).map_err(|error| error.to_string())?;
+        let parsed: Value = serde_json::from_str(reply.trim()).unwrap_or(Value::Null);
+        if parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            if let Some(app) = parsed.get("app") {
+                crate::apps::record(app);
+            }
+            Ok(parsed)
+        } else {
+            Err(parsed.get("error").and_then(Value::as_str).unwrap_or("Не удалось отправить клавишу ввода.").into())
+        }
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn submit() -> Result<Value, String> {
+    Err("Кнопка ввода поддерживается только на macOS.".into())
+}
+/// Whether macOS lets VibeMic drive other apps through Accessibility (needed to insert
+/// at the cursor and to press Send). With `prompt`, macOS shows its permission dialog.
+#[cfg(target_os = "macos")]
+pub fn accessibility_trusted(prompt: bool) -> bool {
+    use core_foundation::base::TCFType;
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrustedWithOptions(options: core_foundation::dictionary::CFDictionaryRef) -> bool;
+    }
+
+    let key = CFString::new("AXTrustedCheckOptionPrompt");
+    let value = if prompt { CFBoolean::true_value() } else { CFBoolean::false_value() };
+    let options = CFDictionary::from_CFType_pairs(&[(key, value)]);
+    unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn accessibility_trusted(_prompt: bool) -> bool {
+    true
+}

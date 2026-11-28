@@ -18,7 +18,7 @@ enum vm_flag {
 	VM_PTT_DOWN = 1u << 0,
 	VM_PTT_UP = 1u << 1,
 	VM_AUDIO = 1u << 2,
-	VM_PAIRING = 1u << 3,        /* Reserved. */
+	VM_ENTER = 1u << 3,         /* The separate submit key was pressed. */
 	VM_BATTERY_STATUS = 1u << 4,
 	VM_HEARTBEAT = 1u << 5,      /* Reserved; audio serves as keepalive. */
 	VM_APPROVAL_ARM = 1u << 6,

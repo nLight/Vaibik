@@ -51,6 +51,7 @@ bool vm_decode(const uint8_t *wire, size_t size, struct vm_header *header)
 	case VM_PTT_DOWN:
 	case VM_APPROVAL_ARM:
 	case VM_APPROVAL_COMMIT:
+	case VM_ENTER:
 		if (timestamp != 0) {
 			return false;
 		}

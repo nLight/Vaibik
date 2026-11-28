@@ -13,6 +13,10 @@
 		ptt_input: ptt-input {
 			gpios = <&gpio0 6 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
 		};
+
+		enter_input: enter-input {
+			gpios = <&gpio0 8 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+		};
 	};
 };
 
