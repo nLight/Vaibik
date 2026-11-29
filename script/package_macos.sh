@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Build VibeMic (desktop-gpui) as a signed macOS app and DMG per architecture, with the
+# Parakeet engine, the native helper and the board firmware inside, then verify it.
 set -euo pipefail
 
 usage() { echo 'Usage: script/package_macos.sh [--signed|--distribution] [arm64|x64|both]'; }
@@ -48,8 +50,13 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 export PATH="$HOME/.cargo/bin:$PATH"
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+export SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
+export MACOSX_DEPLOYMENT_TARGET=13.3
 command -v cargo >/dev/null || fail 'Install a stable Rust toolchain with rustup.'
-if [[ ! -d desktop/node_modules/@tauri-apps/cli ]]; then npm --prefix desktop ci; fi
+command -v node >/dev/null || fail 'Install Node.js 22+ for script/prepare_desktop.mjs.'
+
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' desktop-gpui/Cargo.toml | head -n 1)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Unexpected version in desktop-gpui/Cargo.toml: $version"
 destination="$root/build/source-release/macos"
 if "$distribution"; then destination+="-distribution"
 elif "$signed"; then destination+="-signed"; fi
@@ -100,7 +107,56 @@ notarize() {
   spctl --assess --verbose=2 --type open --context context:primary-signature "$dmg"
 }
 
-version=$(node -p 'require("./desktop/package.json").version')
+# The app bundle: the binary, the staged engine and firmware, Info.plist, signatures.
+build_app() {
+  local target=$1 work=$2
+  local binary="desktop-gpui/target/$target/release/vibemic-gpui"
+  local app="$work/dmg/VibeMic.app"
+  local contents="$app/Contents"
+  mkdir -p "$contents/MacOS" "$contents/Resources/vibemic"
+  cp "$binary" "$contents/MacOS/VibeMic"
+  cp desktop-gpui/assets/icon.icns "$contents/Resources/icon.icns"
+  ditto build/desktop-resources/engine "$contents/Resources/vibemic/engine"
+  ditto build/desktop-resources/firmware "$contents/Resources/vibemic/firmware"
+  # Same identifier as the former Tauri app, so macOS keeps the microphone,
+  # Accessibility and Input Monitoring permissions people already granted.
+  cat > "$contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
+    <key>CFBundleDisplayName</key><string>VibeMic</string>
+    <key>CFBundleExecutable</key><string>VibeMic</string>
+    <key>CFBundleIconFile</key><string>icon</string>
+    <key>CFBundleIdentifier</key><string>dev.vibemic.desktop</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>VibeMic</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$version</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>LSMinimumSystemVersion</key><string>13.3</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>VibeMic uses the selected microphone to transcribe your push-to-talk recordings.</string>
+</dict>
+</plist>
+EOF
+  plutil -lint "$contents/Info.plist" >/dev/null
+  # Sign from the inside out. Ad-hoc builds (identity "-") skip the hardened runtime and
+  # the timestamp, which need a Developer ID.
+  local sign=(/usr/bin/codesign --force --sign "$identity")
+  if [[ "$identity" != - ]]; then sign+=(--options runtime --timestamp); fi
+  while IFS= read -r -d '' file; do
+    if file -b "$file" | grep -q 'Mach-O'; then "${sign[@]}" "$file"; fi
+  done < <(find "$contents/Resources/vibemic/engine" -type f -print0)
+  "${sign[@]}" --entitlements desktop-gpui/assets/entitlements.mac.plist "$app"
+  /usr/bin/codesign --verify --deep --strict "$app"
+  ln -s /Applications "$work/dmg/Applications"
+}
+
 for arch in "${architectures[@]}"; do
   case "$arch" in
     arm64) target=aarch64-apple-darwin; expected=arm64 ;;
@@ -109,32 +165,15 @@ for arch in "${architectures[@]}"; do
   rustup target add "$target" >/dev/null
   env -u VIBEMIC_NEMO_RUNTIME -u VIBEMIC_DRAFT_HELPER -u VIBEMIC_RESOURCES \
     VIBEMIC_MAC_ARCH="$arch" node script/prepare_desktop.mjs
-  if "$signed"; then
-    # Tauri copies these resources unchanged, so give every Mach-O in the engine a
-    # Developer ID signature with the hardened runtime and a timestamp for notarization.
-    while IFS= read -r -d '' file; do
-      if file -b "$file" | grep -q 'Mach-O'; then
-        /usr/bin/codesign --force --sign "$identity" --options runtime --timestamp "$file"
-      fi
-    done < <(find build/desktop-resources/engine -type f -print0)
-  fi
-  if "$signed"; then
-    export APPLE_SIGNING_IDENTITY="$identity"
-  else
-    export APPLE_SIGNING_IDENTITY=-
-  fi
-  # Tauri stages resources in release/VibeMic without clearing removed files.
-  rm -rf "desktop/src-tauri/target/$target/release/VibeMic"
-  # CI=true skips the Finder AppleScript, matching GitHub Actions runners.
-  env -u CSC_LINK -u CSC_NAME -u CSC_KEY_PASSWORD CI=true \
-    npm --prefix desktop run dist -- --target "$target" --bundles dmg
-  unset APPLE_SIGNING_IDENTITY
+  cargo build --release --locked --manifest-path desktop-gpui/Cargo.toml --target "$target"
 
-  built=$(find "desktop/src-tauri/target/$target/release/bundle/dmg" -name '*.dmg' -type f)
-  [[ -n "$built" && "$built" != *$'\n'* ]] || fail "Expected one DMG for $arch."
+  work="$stage/app-$arch"
+  build_app "$target" "$work"
   dmg="$stage/VibeMic-$version-$arch.dmg"
-  mv -f -- "$built" "$dmg"
+  hdiutil create -quiet -volname VibeMic -srcfolder "$work/dmg" -fs HFS+ -format UDZO "$dmg"
+  if "$signed"; then /usr/bin/codesign --force --sign "$identity" --timestamp "$dmg"; fi
   hdiutil verify "$dmg"
+
   hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg"
   mounted=true
   app="$mount/VibeMic.app"
@@ -144,8 +183,7 @@ for arch in "${architectures[@]}"; do
   verify_signer "$app"
   [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$contents/Info.plist") == "$version" ]] \
     || fail "Unexpected version in $app."
-  executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$contents/Info.plist")
-  for binary in "$contents/MacOS/$executable" "$packed/engine/nemo/bin/nemo-speech" \
+  for binary in "$contents/MacOS/VibeMic" "$packed/engine/nemo/bin/nemo-speech" \
       "$packed/engine/vibemic-desktop-draft"; do
     [[ $(lipo -archs "$binary") == "$expected" ]] || fail "Unexpected architecture in $binary."
     /usr/bin/codesign --verify --strict "$binary"
@@ -168,32 +206,4 @@ for arch in "${architectures[@]}"; do
   if "$distribution"; then notarize "$dmg" "$arch"; fi
   mv -f -- "$dmg" "$destination/"
   printf 'Verified %s/%s\n' "$destination" "${dmg##*/}"
-
-  # VibeMic Console (GPUI) reuses the engine staged above for this architecture.
-  console="$stage/VibeMic-Console-$version-$arch.dmg"
-  ./script/package_console_macos.sh "$arch" "$identity" "$console"
-  hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$console"
-  mounted=true
-  app="$mount/VibeMic Console.app"
-  contents="$app/Contents"
-  packed="$contents/Resources/vibemic"
-  /usr/bin/codesign --verify --deep --strict "$app"
-  verify_signer "$app"
-  [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$contents/Info.plist") == "$version" ]] \
-    || fail "Unexpected version in $app."
-  for binary in "$contents/MacOS/vibemic-gpui" "$packed/engine/nemo/bin/nemo-speech" \
-      "$packed/engine/vibemic-desktop-draft"; do
-    [[ $(lipo -archs "$binary") == "$expected" ]] || fail "Unexpected architecture in $binary."
-    /usr/bin/codesign --verify --strict "$binary"
-    verify_signer "$binary"
-  done
-  hdiutil detach "$mount" -quiet
-  mounted=false
-  if "$signed"; then
-    /usr/bin/codesign --verify --strict "$console"
-    verify_signer "$console"
-  fi
-  if "$distribution"; then notarize "$console" "$arch"; fi
-  mv -f -- "$console" "$destination/"
-  printf 'Verified %s/%s\n' "$destination" "${console##*/}"
 done

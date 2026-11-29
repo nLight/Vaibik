@@ -28,10 +28,13 @@ fn pick_input(host: &cpal::Host) -> Option<cpal::Device> {
     if let Ok(devices) = host.input_devices() {
         let devices: Vec<_> = devices.collect();
         if let Some(name) = chosen {
-            if let Some(device) = devices.into_iter().find(|device| device.name().ok().as_deref() == Some(name.as_str())) {
-                return Some(device);
+            if let Some(index) = devices.iter().position(|device| device.name().ok().as_deref() == Some(name.as_str())) {
+                return devices.into_iter().nth(index);
             }
-        } else if let Some(device) = devices
+        }
+        // Automatic, or the chosen input is gone (or is a web deviceId the Tauri companion
+        // saved): use the VibeMic input when it is there.
+        if let Some(device) = devices
             .into_iter()
             .find(|device| device.name().map(|name| name.to_lowercase().contains(DONGLE_NAME)).unwrap_or(false))
         {
@@ -53,6 +56,27 @@ impl Recorder {
     pub fn start() -> Result<Self, String> {
         let host = cpal::default_host();
         let device = pick_input(&host).ok_or("Микрофон не найден.")?;
+        Self::open(device)
+    }
+
+    /// Records from the VibeMic input itself (the dongle, or the transmitter over USB
+    /// when it is wired), whatever microphone dictation uses.
+    pub fn start_vibemic(wired: bool) -> Result<Self, String> {
+        let host = cpal::default_host();
+        let wired_name = "ptt dictation mic (usb)";
+        let device = host
+            .input_devices()
+            .map_err(|error| error.to_string())?
+            .filter(|device| {
+                let name = device.name().unwrap_or_default().to_lowercase();
+                name.contains(DONGLE_NAME) && name.contains(wired_name) == wired
+            })
+            .next()
+            .ok_or("Не удалось выбрать PTT Dictation Mic. Проверьте аудиовход на странице «Распознавание».")?;
+        Self::open(device)
+    }
+
+    fn open(device: cpal::Device) -> Result<Self, String> {
         let name = device.name().unwrap_or_default();
         let supported = device.default_input_config().map_err(|error| error.to_string())?;
         let rate = supported.sample_rate().0;

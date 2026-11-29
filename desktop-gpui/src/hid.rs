@@ -19,6 +19,38 @@ const BATTERY_FRESH: Duration = Duration::from_secs(30);
 
 static CONNECTION: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static BATTERY: Mutex<Option<(Battery, Instant)>> = Mutex::new(None);
+static RELEASE: Mutex<Option<Release>> = Mutex::new(None);
+
+/// What the firmware reports with a PTT release: why the take ended and how the radio
+/// link held up. The button and sound check shows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Release {
+    /// 1 released, 2 radio timeout, 3 host timeout, 4 USB stopped, 5 superseded.
+    pub end: u8,
+    pub weakest_dbm: Option<i32>,
+    pub silent_ms: u16,
+    pub usb_errors: u16,
+}
+
+fn decode_release(data: &[u8]) -> Release {
+    let magnitude = data[3];
+    Release {
+        end: data[2],
+        weakest_dbm: (1..=127).contains(&magnitude).then(|| -i32::from(magnitude)),
+        silent_ms: u16::from_le_bytes([data[4], data[5]]),
+        usb_errors: u16::from_le_bytes([data[6], data[7]]),
+    }
+}
+
+/// The statistics of the last PTT release.
+pub fn last_release() -> Option<Release> {
+    *RELEASE.lock().unwrap()
+}
+
+/// The board is connected over USB directly (not through the radio dongle).
+pub fn wired() -> bool {
+    device_name().is_some_and(|name| name.contains(WIRED_PRODUCT))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Battery {
@@ -112,10 +144,10 @@ pub fn spawn() {
 /// shortcut. The firmware only accepts a shortcut while its PTT key is down.
 pub fn send_feature(command: u8) -> Result<(), String> {
     let (reply, result) = mpsc::channel();
-    let sender = requests().lock().unwrap().clone().ok_or("USB HID недоступен.")?;
+    let sender = requests().lock().unwrap().clone().ok_or("VibeMic не подключён.")?;
     sender
         .send(Request { feature: vec![command], reply })
-        .map_err(|_| "USB HID недоступен.".to_string())?;
+        .map_err(|_| "VibeMic не подключён.".to_string())?;
     result
         .recv_timeout(Duration::from_millis(500))
         .unwrap_or_else(|_| Err("Плата не ответила на команду хоткея.".into()))
@@ -219,10 +251,21 @@ fn run(rx: Receiver<Request>) {
                 match device.read_timeout(&mut buffer, READ_TIMEOUT_MS) {
                     Ok(0) => {}
                     Ok(count) => {
-                        if let Some(battery) = decode_battery(&buffer[..count]) {
+                        let data = &buffer[..count];
+                        if let Some(battery) = decode_battery(data) {
                             set_battery(Some(battery));
                         }
-                        if let Some(command) = report_command(&buffer[..count], &mut pressed) {
+                        if let Some((edge, token)) = crate::approval::decode(data) {
+                            if !pressed && dictation::idle() {
+                                crate::approval::edge(edge, token);
+                            }
+                        }
+                        if let Some(command) = report_command(data, &mut pressed) {
+                            match command {
+                                Command::PttDown => crate::approval::cancel(),
+                                Command::PttUp(_) => *RELEASE.lock().unwrap() = Some(decode_release(data)),
+                                _ => {}
+                            }
                             dictation::send(command);
                         }
                     }
@@ -250,6 +293,9 @@ fn report_command(data: &[u8], pressed: &mut bool) -> Option<Command> {
         return None;
     }
     let value = data[1];
+    if value == 5 {
+        return (!*pressed).then_some(Command::Submit);
+    }
     if value > 1 {
         return None;
     }
@@ -296,6 +342,22 @@ mod tests {
         assert!(decode_battery(&report(1, 2000)).is_none());
         assert!(decode_battery(&report(0, 3900)).is_none());
         assert!(decode_battery(&[1, 1, 0, 0, 0, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn submit_report_maps_while_idle() {
+        let mut pressed = false;
+        assert!(matches!(report_command(&[1, 5, 0, 0, 0, 0, 0, 0], &mut pressed), Some(Command::Submit)));
+        assert!(!pressed);
+        assert!(matches!(report_command(&[1, 1, 0, 0, 0, 0, 0, 0], &mut pressed), Some(Command::PttDown)));
+        assert!(report_command(&[1, 5, 0, 0, 0, 0, 0, 0], &mut pressed).is_none());
+    }
+
+    #[test]
+    fn release_statistics_decode() {
+        let release = decode_release(&[1, 0, 2, 71, 0x2c, 0x01, 3, 0]);
+        assert_eq!(release, Release { end: 2, weakest_dbm: Some(-71), silent_ms: 300, usb_errors: 3 });
+        assert_eq!(decode_release(&[1, 0, 1, 0, 0, 0, 0, 0]).weakest_dbm, None);
     }
 
     #[test]

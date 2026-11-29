@@ -84,15 +84,9 @@ if (process.env.VIBEMIC_DRAFT_HELPER) {
     run('xcrun', ['--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-O',
         '-module-cache-path', cache, '-target', `${macArchitecture}-apple-macosx13.0`,
         path.join(swift, 'Support.swift'), path.join(swift, 'Destination.swift'),
-        path.join(swift, 'Approval.swift'),
+        path.join(swift, 'Approval.swift'), path.join(swift, 'Submit.swift'),
         path.join(swift, 'NativeDictation.swift'),
         path.join(swift, 'desktop-draft', 'main.swift'), '-o', helper]);
     run('/usr/bin/codesign', ['--force', '--sign', '-', helper]);
-} else if (process.platform === 'win32') {
-    const helperBuild = path.join(build, 'desktop-draft-windows');
-    run('cmake', ['-S', path.join(root, 'host', 'windows'), '-B', helperBuild, '-DCMAKE_BUILD_TYPE=Release']);
-    run('cmake', ['--build', helperBuild, '--config', 'Release']);
-    const release = path.join(helperBuild, 'Release', helperName);
-    await fs.copyFile(await exists(release) ? release : path.join(helperBuild, helperName), helper);
 }
 console.log(resources);

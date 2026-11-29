@@ -25,6 +25,7 @@ LOG_MODULE_REGISTER(vibemic_tx, LOG_LEVEL_INF);
 #define UP_RESTART_DELAY_MS 12u
 
 static const struct gpio_dt_spec ptt = GPIO_DT_SPEC_GET(DT_NODELABEL(ptt_input), gpios);
+static const struct gpio_dt_spec enter = GPIO_DT_SPEC_GET(DT_NODELABEL(enter_input), gpios);
 static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
 static int16_t pre_roll[PRE_ROLL_BLOCKS][VM_BLOCK_SAMPLES];
 
@@ -166,14 +167,19 @@ int main(void)
 	uint32_t usb = 0, press_usb = 0;
 	uint32_t battery_at = 0;
 	unsigned write = 0, have = 0, debounce = 0;
+	unsigned enter_debounce = 0;
+	bool enter_pressed = false;
 	struct vm_ptt_gesture ptt_state = {0};
 	struct vm_dynamics dynamics;
 	int err;
 
-	if (!gpio_is_ready_dt(&ptt) || !gpio_is_ready_dt(&led)) {
+	if (!gpio_is_ready_dt(&ptt) || !gpio_is_ready_dt(&enter) || !gpio_is_ready_dt(&led)) {
 		return -ENODEV;
 	}
 	err = gpio_pin_configure_dt(&ptt, GPIO_INPUT);
+	if (err == 0) {
+		err = gpio_pin_configure_dt(&enter, GPIO_INPUT);
+	}
 	if (err == 0) {
 		err = gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE);
 	}
@@ -276,6 +282,21 @@ int main(void)
 				send_audio(press_usb, event, session, 0, NULL);
 			} else {
 				ptt_state.armed = false;
+			}
+		}
+		int enter_level = gpio_pin_get_dt(&enter);
+
+		if (enter_level < 0 || (enter_level != 0) == enter_pressed) {
+			enter_debounce = 0;
+		} else if (++enter_debounce == DEBOUNCE_BLOCKS) {
+			enter_debounce = 0;
+			enter_pressed = enter_level != 0;
+			if (enter_pressed && !ptt_state.recording) {
+				ptt_state.armed = false;
+				/* Same immediacy rule as the approval gesture: skip the audio backlog. */
+				if (usb || k_msgq_num_used_get(&tx_queue) == 0) {
+					send_audio(usb, VM_ENTER, session, 0, NULL);
+				}
 			}
 		}
 		if (IS_ENABLED(CONFIG_VIBEMIC_DIRECT_USB) && usb == vm_usb_connection() && usb) {

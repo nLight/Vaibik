@@ -2,7 +2,8 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -11,6 +12,7 @@ use sha2::{Digest, Sha256};
 const MODEL_FILE: &str = "parakeet-tdt-0.6b-v3.q8_0.gguf";
 const MODEL_SIZE: u64 = 713_975_456;
 const MODEL_SHA256: &str = "e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e";
+const MODEL_REVISION: &str = "541d1f99c6b0c3cd0b11a95167540bb8edefd82b";
 const SERVER_PORT: u16 = 8790;
 
 static MODEL_VERIFIED: OnceLock<()> = OnceLock::new();
@@ -28,48 +30,170 @@ pub fn model_file() -> PathBuf {
     model_directory().join(MODEL_FILE)
 }
 
-// Engine resources inside this app's own bundle (VibeMic Console.app/Contents/Resources).
-fn bundled_engine() -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
-    let contents = executable.parent()?.parent()?;
-    Some(contents.join("Resources/vibemic/engine"))
+/// Resources shipped with the app (`engine/`, `firmware/`): inside the bundle
+/// (VibeMic.app/Contents/Resources/vibemic), or the staged build tree for a dev run.
+pub fn resources() -> PathBuf {
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|executable| Some(executable.parent()?.parent()?.join("Resources/vibemic")));
+    match bundled {
+        Some(bundled) if bundled.is_dir() => bundled,
+        _ => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../build/desktop-resources"),
+    }
 }
 
-// The nemo-speech runtime ships inside this app's bundle or the installed VibeMic bundle;
-// fall back to the staged build tree so a dev run works without installing.
 pub fn runtime() -> Result<PathBuf, String> {
     let tool = if cfg!(windows) { "nemo-speech.exe" } else { "nemo-speech" };
-    let candidates = [
-        bundled_engine().map(|engine| engine.join("nemo/bin").join(tool)).unwrap_or_default(),
-        PathBuf::from("/Applications/VibeMic.app/Contents/Resources/vibemic/engine/nemo/bin").join(tool),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../build/desktop-resources/engine/nemo/bin")
-            .join(tool),
-    ];
-    for candidate in candidates {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
+    let path = resources().join("engine/nemo/bin").join(tool);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err("Движок Parakeet отсутствует в этой сборке.".into())
     }
-    Err("Движок распознавания nemo-speech не найден.".into())
 }
 
 pub fn helper() -> Option<PathBuf> {
     let tool = if cfg!(windows) { "vibemic-desktop-draft.exe" } else { "vibemic-desktop-draft" };
-    let candidates = [
-        bundled_engine().map(|engine| engine.join(tool)).unwrap_or_default(),
-        PathBuf::from("/Applications/VibeMic.app/Contents/Resources/vibemic/engine").join(tool),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../build/desktop-resources/engine").join(tool),
-    ];
-    candidates.into_iter().find(|path| path.is_file())
+    Some(resources().join("engine").join(tool)).filter(|path| path.is_file())
 }
 
 pub fn model_installed() -> bool {
     let file = model_file();
     match fs::metadata(&file) {
-        Ok(stat) => stat.is_file() && stat.len() == MODEL_SIZE,
+        Ok(stat) => stat.is_file() && stat.len() == MODEL_SIZE && !DAMAGED.load(Ordering::Relaxed),
         Err(_) => false,
     }
+}
+
+// ---- Model download ----
+
+/// A full check found the model file corrupt; it stays "damaged" until replaced.
+static DAMAGED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelState {
+    pub installed: bool,
+    pub damaged: bool,
+    /// Bytes received and expected while a download runs.
+    pub progress: Option<(u64, u64)>,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct Download {
+    cancel: Option<Arc<AtomicBool>>,
+    received: u64,
+    error: Option<String>,
+}
+
+fn download() -> &'static Mutex<Download> {
+    static DOWNLOAD: OnceLock<Mutex<Download>> = OnceLock::new();
+    DOWNLOAD.get_or_init(|| Mutex::new(Download::default()))
+}
+
+pub fn model_state() -> ModelState {
+    let guard = download().lock().unwrap();
+    let file = model_file();
+    let present = file.exists();
+    let installed = model_installed();
+    ModelState {
+        installed,
+        damaged: present && !installed,
+        progress: guard.cancel.as_ref().map(|_| (guard.received, MODEL_SIZE)),
+        error: guard.error.clone(),
+    }
+}
+
+/// Downloads the pinned Parakeet model from Hugging Face in the background, checking
+/// size and SHA-256 before it replaces the installed file.
+pub fn install_model() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = download().lock().unwrap();
+        if guard.cancel.is_some() {
+            return;
+        }
+        *guard = Download { cancel: Some(cancel.clone()), received: 0, error: None };
+    }
+    std::thread::spawn(move || {
+        let outcome = fetch_model(&cancel);
+        let mut guard = download().lock().unwrap();
+        guard.cancel = None;
+        guard.error = match outcome {
+            Ok(()) => None,
+            Err(_) if cancel.load(Ordering::Relaxed) => None,
+            Err(error) => Some(error),
+        };
+        drop(guard);
+        if model_installed() {
+            crate::dictation::reset_status();
+            let _ = ensure_server();
+        }
+    });
+}
+
+pub fn cancel_model() {
+    if let Some(cancel) = &download().lock().unwrap().cancel {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+fn fetch_model(cancel: &AtomicBool) -> Result<(), String> {
+    let directory = model_directory();
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let destination = model_file();
+    let temporary = directory.join(format!("{MODEL_FILE}.{}.download", uuid::Uuid::new_v4()));
+    let outcome = (|| -> Result<(), String> {
+        let url = format!("https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/{MODEL_REVISION}/{MODEL_FILE}");
+        let mut child = Command::new("curl")
+            .args(["-sS", "-L", "--max-time", "1800", "-w", "%{http_code}", "-o"])
+            .arg(&temporary)
+            .arg(&url)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let status = loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Загрузка отменена.".into());
+            }
+            let received = fs::metadata(&temporary).map(|stat| stat.len()).unwrap_or(0);
+            download().lock().unwrap().received = received;
+            if received > MODEL_SIZE {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Файл модели превышает ожидаемый размер.".into());
+            }
+            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        let mut code = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut code);
+        }
+        let code = code.trim();
+        if !code.is_empty() && code != "200" {
+            return Err(format!("Сервер моделей ответил {code}."));
+        }
+        if !status.success() {
+            return Err("Не удалось скачать модель. Проверьте подключение к интернету.".into());
+        }
+        if fs::metadata(&temporary).map(|stat| stat.len()).unwrap_or(0) != MODEL_SIZE
+            || file_digest(&temporary)? != MODEL_SHA256
+        {
+            return Err("Контрольная сумма модели не совпала. Попробуйте скачать ещё раз.".into());
+        }
+        fs::rename(&temporary, &destination).map_err(|error| error.to_string())?;
+        DAMAGED.store(false, Ordering::Relaxed);
+        let _ = fs::remove_file(app_support().join("model.verify"));
+        Ok(())
+    })();
+    let _ = fs::remove_file(&temporary);
+    outcome
 }
 
 fn file_digest(path: &Path) -> Result<String, String> {
@@ -93,7 +217,8 @@ pub fn verify_model() -> Result<PathBuf, String> {
     }
     let digest = file_digest(&file)?;
     if digest != MODEL_SHA256 {
-        return Err("Файл модели повреждён. Перескачайте модель.".into());
+        DAMAGED.store(true, Ordering::Relaxed);
+        return Err("Файл модели повреждён. Перескачайте модель на странице «Распознавание».".into());
     }
     Ok(file)
 }

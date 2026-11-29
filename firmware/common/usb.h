@@ -24,6 +24,7 @@ void vm_usb_stop(void);
 uint32_t vm_usb_connection(void);
 int vm_usb_key(bool down, const struct vm_link_stats *stats);
 int vm_usb_approval(enum vm_flag flag, uint32_t token);
+int vm_usb_enter(void);
 int vm_usb_battery(const struct vm_battery *battery);
 bool vm_usb_key_sent(void);
 void vm_usb_shortcut_tick(void);

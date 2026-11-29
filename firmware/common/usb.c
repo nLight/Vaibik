@@ -321,6 +321,20 @@ int vm_usb_approval(enum vm_flag flag, uint32_t token)
 	return submit_report();
 }
 
+int vm_usb_enter(void)
+{
+	if (!VENDOR_HID) {
+		return -ENOTSUP;
+	}
+	if (!claim_report()) {
+		return -EAGAIN;
+	}
+	memset(key_report, 0, sizeof(key_report));
+	key_report[0] = VIBEMIC_HID_VERSION;
+	key_report[1] = 5;
+	return submit_report();
+}
+
 bool vm_usb_key_sent(void)
 {
 	return vm_usb_connection() && !atomic_get(&suspended) && !atomic_get(&key_busy);

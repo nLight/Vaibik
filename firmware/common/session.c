@@ -158,6 +158,13 @@ void vm_session_accept(const uint8_t *wire, size_t size, uint8_t rssi, uint32_t 
 		battery_pending = true;
 		return; /* Telemetry never opens or extends an audio/gesture session. */
 	}
+	if (header.flags == VM_ENTER) {
+		approval.armed = false;
+		if (phase == IDLE && !key_down) {
+			vm_usb_enter();
+		}
+		return;
+	}
 	if (header.flags == VM_APPROVAL_ARM) {
 		if (!approval.seen || approval.token != header.session) {
 			approval.token = header.session;
