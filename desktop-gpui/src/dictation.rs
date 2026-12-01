@@ -55,9 +55,14 @@ pub struct SubmitEntry {
 #[derive(Clone)]
 pub struct LogEntry {
     pub at: String,
-    pub text: Option<String>,
-    pub native: Option<String>,
-    pub submit: Option<SubmitEntry>,
+    pub event: LogEvent,
+}
+
+#[derive(Clone)]
+pub enum LogEvent {
+    Transcript(String),
+    Backup { app: String, result: Result<String, String> },
+    Submit(SubmitEntry),
 }
 
 #[derive(Clone)]
@@ -87,7 +92,8 @@ struct Shared {
 static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
 static SENDER: OnceLock<Sender<Command>> = OnceLock::new();
 static JOBS: OnceLock<Sender<Job>> = OnceLock::new();
-static PENDING: AtomicUsize = AtomicUsize::new(0);
+static PENDING_LOCAL: AtomicUsize = AtomicUsize::new(0);
+static PENDING_BACKUP: AtomicUsize = AtomicUsize::new(0);
 
 // Claude: if its button still looks idle after the ⌘D tap, press it once via
 // Accessibility; if it is still idle after that, record locally instead.
@@ -115,11 +121,11 @@ fn shared() -> &'static Mutex<Shared> {
     })
 }
 
-/// Nothing is being recorded, transcribed or checked: the approval gesture may act. A
-/// finished button and sound check only keeps its result on screen.
+/// No recording, local dictation or link check can interfere with the approval gesture.
+/// A pending backup only updates VibeMic, so it leaves the gesture available.
 pub fn idle() -> bool {
     let guard = shared().lock().unwrap();
-    !guard.recording && !link_active(guard.link.as_ref()) && PENDING.load(Ordering::SeqCst) == 0
+    !guard.recording && !link_active(guard.link.as_ref()) && PENDING_LOCAL.load(Ordering::SeqCst) == 0
 }
 
 /// The button and sound check is waiting for, or recording, a press.
@@ -166,12 +172,13 @@ fn cue(kind: &str) {
 }
 
 // Session-only journal, newest last; the faceplate renders it in reverse.
-fn push_log(entry: LogEntry) {
-    let mut guard = shared().lock().unwrap();
-    guard.log.push(entry);
-    let overflow = guard.log.len().saturating_sub(200);
-    if overflow > 0 {
-        guard.log.drain(0..overflow);
+impl Shared {
+    fn push_log(&mut self, entry: LogEntry) {
+        self.log.push(entry);
+        let overflow = self.log.len().saturating_sub(200);
+        if overflow > 0 {
+            self.log.drain(0..overflow);
+        }
     }
 }
 
@@ -199,7 +206,7 @@ pub fn snapshot() -> Snapshot {
         status: guard.status.clone(),
         transcript: guard.transcript.clone(),
         recording: guard.recording,
-        busy: PENDING.load(Ordering::SeqCst) > 0,
+        busy: PENDING_LOCAL.load(Ordering::SeqCst) > 0 || PENDING_BACKUP.load(Ordering::SeqCst) > 0,
         insert_mode: guard.insert_mode,
         sound: guard.sound,
         native: guard.native,
@@ -231,8 +238,9 @@ pub fn start() {
     // One recognizer job at a time, in press order, so a new press never waits on the last one.
     std::thread::spawn(move || {
         while let Ok(job) = jobs_rx.recv() {
+            let pending = job.delivery.pending();
             finish(job);
-            PENDING.fetch_sub(1, Ordering::SeqCst);
+            pending.fetch_sub(1, Ordering::SeqCst);
         }
     });
     if shared().lock().unwrap().native {
@@ -243,7 +251,11 @@ pub fn start() {
 
 enum Take {
     Local { recorder: audio::Recorder, target_pid: Option<i32>, hardware: bool },
-    Native { route: Route, check: Option<(Instant, bool)> },
+    Native {
+        route: Route,
+        check: Option<(Instant, bool)>,
+        backup: Result<audio::Recorder, String>,
+    },
 }
 
 fn controller(rx: mpsc::Receiver<Command>) {
@@ -316,7 +328,7 @@ fn controller(rx: mpsc::Receiver<Command>) {
                 _ => {}
             },
             Command::Submit => {
-                if take.is_none() && PENDING.load(Ordering::SeqCst) == 0 {
+                if take.is_none() && PENDING_LOCAL.load(Ordering::SeqCst) == 0 {
                     submit();
                 } else {
                     trace("кнопка ввода: занято, пропуск");
@@ -461,11 +473,9 @@ fn submit() {
             let key = if raw == "cmdEnter" { "⌘Enter" } else { "Enter" };
             let app = reply.get("app").and_then(|app| app.get("name")).and_then(serde_json::Value::as_str).unwrap_or("");
             trace(format!("ввод: {key} · {app}"));
-            push_log(LogEntry {
+            shared().lock().unwrap().push_log(LogEntry {
                 at: log_time(),
-                text: None,
-                native: None,
-                submit: Some(SubmitEntry { app: app.to_string(), key: raw.to_string() }),
+                event: LogEvent::Submit(SubmitEntry { app: app.to_string(), key: raw.to_string() }),
             });
             set_status(if app.is_empty() {
                 tf("Отправлено: {0}.", &[&key])
@@ -521,14 +531,20 @@ fn start_native(route: Route) -> Option<Take> {
         Shortcut::None => None,
     };
     set_recording(true);
-    push_log(LogEntry { at: log_time(), text: None, native: Some(app.clone()), submit: None });
-    set_status(tf("Диктовка в {0}… отпустите кнопку, чтобы закончить.", &[&app]));
+    set_status(tf("Отпустите кнопку, чтобы завершить диктовку в {0}.", &[&app]));
+    // Let the native app start first. Opening our input can also start the dongle's
+    // USB playout, so keep this recording scoped to the current press.
+    let backup = if engine::model_installed() {
+        start_recording("резервная запись")
+    } else {
+        Err("Модель Parakeet не установлена.".into())
+    };
     cue("start");
-    Some(Take::Native { route, check })
+    Some(Take::Native { route, check, backup })
 }
 
 fn check_claude(take: &mut Option<Take>) {
-    let Some(Take::Native { route, check }) = take else { return };
+    let Some(Take::Native { route, check, .. }) = take else { return };
     let Some((_, abandon)) = *check else { return };
     let idle = native::claude_idle(route.session, abandon);
     trace(format!("Claude: кнопка диктовки {} (abandon={abandon})", if idle { "простаивает" } else { "активна" }));
@@ -537,11 +553,15 @@ fn check_claude(take: &mut Option<Take>) {
     } else if !abandon {
         *check = Some((Instant::now() + CLAUDE_ABANDON_AFTER, true));
     } else {
-        // Claude never started (no focused composer): record here so the phrase still lands.
+        // Claude never started. Deliver the recording we already have as local dictation.
         let _ = hid::send_feature(0);
-        *take = None;
-        set_recording(false);
-        begin_local(take, true);
+        let Some(Take::Native { backup, .. }) = take.take() else { return };
+        if let Ok(recorder) = backup {
+            *take = Some(Take::Local { recorder, target_pid: insert::frontmost_pid(), hardware: true });
+        } else {
+            set_recording(false);
+            begin_local(take, true);
+        }
         if take.is_some() {
             set_status(t("Claude не включил диктовку — записываю сам."));
         }
@@ -549,29 +569,43 @@ fn check_claude(take: &mut Option<Take>) {
 }
 
 fn stop_native(take: &mut Option<Take>, reason: u8) {
-    let Some(Take::Native { route, .. }) = take.take() else { return };
-    set_recording(false);
-    cue("stop");
+    let Some(Take::Native { route, backup, .. }) = take.take() else { return };
     if route.shortcut != Shortcut::Codex {
         native::finish(route.session, false);
     }
-    let app = if route.app.is_empty() { t("приложение") } else { route.app };
-    set_status(match reason {
-        END_HOST_TIMEOUT => tf("{0} не открыл микрофон VibeMic — выберите его входом в настройках {1}.", &[&app, &app]),
-        END_RADIO_TIMEOUT => t("Связь с передатчиком прервалась — фраза могла обрезаться."),
-        _ => tf("Готово: {0} распознаёт сам.", &[&app]),
+    let app = if route.app.is_empty() { t("Приложение") } else { route.app };
+    let recording = backup.and_then(audio::Recorder::stop).and_then(|wav| {
+        if is_silent(&wav) {
+            Err("Речь не распознана.".into())
+        } else {
+            Ok(wav)
+        }
     });
+    cue("stop");
+    match recording {
+        Ok(wav) => queue(wav, Delivery::Backup { app, reason }),
+        Err(error) => {
+            trace(format!("резервная запись не удалась: {error}"));
+            let mut guard = shared().lock().unwrap();
+            guard.recording = false;
+            guard.finish_backup(app, reason, Err(error));
+        }
+    }
+}
+
+fn start_recording(kind: &str) -> Result<audio::Recorder, String> {
+    let opened = Instant::now();
+    let started = audio::Recorder::start();
+    trace(match &started {
+        Ok(recorder) => format!("{kind}: {} ({} ms)", recorder.device(), opened.elapsed().as_millis()),
+        Err(error) => format!("{kind}: {error}"),
+    });
+    started
 }
 
 fn begin_local(take: &mut Option<Take>, hardware: bool) {
     let target_pid = insert::frontmost_pid();
-    let opened = Instant::now();
-    let started = audio::Recorder::start();
-    trace(match &started {
-        Ok(recorder) => format!("своя запись: {} ({} ms)", recorder.device(), opened.elapsed().as_millis()),
-        Err(error) => format!("своя запись не началась: {error}"),
-    });
-    match started {
+    match start_recording("своя запись") {
         Ok(recorder) => {
             *take = Some(Take::Local { recorder, target_pid, hardware });
             set_recording(true);
@@ -587,7 +621,6 @@ fn begin_local(take: &mut Option<Take>, hardware: bool) {
 
 fn stop_local(take: &mut Option<Take>) {
     let Some(Take::Local { recorder, target_pid, .. }) = take.take() else { return };
-    set_recording(false);
     cue("stop");
     let stopped = recorder.stop();
     trace(match &stopped {
@@ -597,14 +630,12 @@ fn stop_local(take: &mut Option<Take>) {
     match stopped {
         Ok(wav) => {
             let insert_mode = shared().lock().unwrap().insert_mode;
-            let Some(jobs) = JOBS.get() else { return };
-            PENDING.fetch_add(1, Ordering::SeqCst);
-            set_status(t("Распознавание Parakeet…"));
-            if jobs.send(Job { wav, target_pid, insert_mode }).is_err() {
-                PENDING.fetch_sub(1, Ordering::SeqCst);
-            }
+            queue(wav, Delivery::Local { target_pid, insert_mode });
         }
-        Err(error) => set_status(tf("Запись не удалась: {0}", &[&t(&error)])),
+        Err(error) => {
+            set_recording(false);
+            set_status(tf("Запись не удалась: {0}", &[&t(&error)]));
+        }
     }
 }
 
@@ -614,8 +645,35 @@ fn current_pid() -> Option<i32> {
 
 struct Job {
     wav: Vec<u8>,
-    target_pid: Option<i32>,
-    insert_mode: bool,
+    delivery: Delivery,
+}
+
+enum Delivery {
+    Local { target_pid: Option<i32>, insert_mode: bool },
+    Backup { app: String, reason: u8 },
+}
+
+impl Delivery {
+    fn pending(&self) -> &'static AtomicUsize {
+        match self {
+            Self::Local { .. } => &PENDING_LOCAL,
+            Self::Backup { .. } => &PENDING_BACKUP,
+        }
+    }
+}
+
+fn queue(wav: Vec<u8>, delivery: Delivery) {
+    let pending = delivery.pending();
+    pending.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut guard = shared().lock().unwrap();
+        guard.recording = false;
+        guard.status = t("Распознавание Parakeet…");
+    }
+    if !JOBS.get().is_some_and(|jobs| jobs.send(Job { wav, delivery }).is_ok()) {
+        pending.fetch_sub(1, Ordering::SeqCst);
+        set_status(t("Распознавание Parakeet недоступно."));
+    }
 }
 
 fn finish(job: Job) {
@@ -624,11 +682,18 @@ fn finish(job: Job) {
         Ok(text) => format!("распознано: {} символов", text.chars().count()),
         Err(error) => format!("ошибка распознавания: {error}"),
     });
+    match job.delivery {
+        Delivery::Local { target_pid, insert_mode } => finish_local(result, target_pid, insert_mode),
+        Delivery::Backup { app, reason } => shared().lock().unwrap().finish_backup(app, reason, result),
+    }
+}
+
+fn finish_local(result: Result<String, String>, target_pid: Option<i32>, insert_mode: bool) {
     let (transcript, status, ok) = match result {
         Ok(text) if text.is_empty() => (None, t("Речь не распознана."), false),
         Ok(text) => {
             let copied = insert::write_clipboard(&text).map_err(|error| t(&error));
-            let inserted = job.insert_mode.then(|| insert::insert(&text, job.target_pid).map_err(|error| t(&error)));
+            let inserted = insert_mode.then(|| insert::insert(&text, target_pid).map_err(|error| t(&error)));
             let message = match (copied, inserted) {
                 (Ok(()), None) => t("Скопировано в буфер обмена."),
                 (Ok(()), Some(Ok(()))) => t("Скопировано в буфер обмена. Вставлено в активное поле."),
@@ -637,7 +702,6 @@ fn finish(job: Job) {
                 (Err(error), Some(Ok(()))) => tf("Буфер обмена: {0}. Вставлено в активное поле.", &[&error]),
                 (Err(copy), Some(Err(paste))) => tf("Буфер обмена: {0}. Вставка: {1}.", &[&copy, &paste]),
             };
-            push_log(LogEntry { at: log_time(), text: Some(text.clone()), native: None, submit: None });
             (Some(text), message, true)
         }
         Err(error) => (None, tf("Ошибка распознавания: {0}", &[&t(&error)]), false),
@@ -645,7 +709,8 @@ fn finish(job: Job) {
     {
         let mut guard = shared().lock().unwrap();
         if let Some(text) = transcript {
-            guard.transcript = text;
+            guard.transcript.clone_from(&text);
+            guard.push_log(LogEntry { at: log_time(), event: LogEvent::Transcript(text) });
         }
         // Keep the live recording hint while a newer take is still being recorded.
         if !guard.recording {
@@ -653,4 +718,72 @@ fn finish(job: Job) {
         }
     }
     cue(if ok { "done" } else { "error" });
+}
+
+impl Shared {
+    fn finish_backup(&mut self, app: String, reason: u8, result: Result<String, String>) {
+        let result = match result {
+            Ok(text) if text.trim().is_empty() => Err(t("Речь не распознана.")),
+            other => other.map_err(|error| t(&error)),
+        };
+        if let Ok(text) = &result {
+            self.transcript.clone_from(text);
+        }
+        if !self.recording {
+            let status = match &result {
+                Ok(_) => t("Копия Parakeet готова."),
+                Err(error) => tf("Копия Parakeet недоступна. {0}", &[error]),
+            };
+            self.status = match reason {
+                END_HOST_TIMEOUT => format!("{status} {}", t("Донгл не дождался открытия аудиовхода.")),
+                END_RADIO_TIMEOUT => format!("{status} {}", t("Связь с передатчиком прервалась — фраза могла обрезаться.")),
+                _ => status,
+            };
+        }
+        self.push_log(LogEntry { at: log_time(), event: LogEvent::Backup { app, result } });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> Shared {
+        Shared {
+            status: String::new(),
+            transcript: "Previous phrase".into(),
+            recording: false,
+            insert_mode: true,
+            sound: false,
+            native: true,
+            log: Vec::new(),
+            link: None,
+        }
+    }
+
+    #[test]
+    fn native_backup_keeps_text_and_the_next_recording_status() {
+        let mut state = state();
+        state.recording = true;
+        state.status = "Next recording".into();
+
+        state.finish_backup("Codex".into(), 1, Ok("Recovered phrase".into()));
+
+        assert_eq!(state.status, "Next recording");
+        assert_eq!(state.transcript, "Recovered phrase");
+        assert!(matches!(&state.log[0].event, LogEvent::Backup { app, result: Ok(text) }
+            if app == "Codex" && text == "Recovered phrase"));
+    }
+
+    #[test]
+    fn empty_or_failed_native_backup_leaves_previous_draft_available() {
+        for result in [Ok(" \n".into()), Err("Запись пуста.".into())] {
+            let mut state = state();
+            state.finish_backup("Claude".into(), 1, result);
+
+            assert_eq!(state.transcript, "Previous phrase");
+            assert!(matches!(&state.log[0].event, LogEvent::Backup { result: Err(error), .. }
+                if state.status.contains(error)));
+        }
+    }
 }

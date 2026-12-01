@@ -4,7 +4,7 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::{InteractiveElement, StatefulInteractiveElement};
 use gpui_kit::*;
 
-use crate::dictation::{self, Command, Snapshot};
+use crate::dictation::{self, Command, LogEvent, Snapshot};
 use crate::i18n::{t, tf};
 use crate::motion::{blend_shadows, mix, mix_c, Motion, FADE_MS, LED_MS, PRESS_MS, PTT_PRESS_MS};
 use crate::{audio, hid, Universal};
@@ -538,6 +538,7 @@ pub(crate) fn overview(snap: &Snapshot, this: &mut Universal, cx: &mut Context<U
     });
     let has_text = !snap.insert_mode && !snap.transcript.trim().is_empty();
     let empty = if snap.insert_mode { snap.log.is_empty() } else { snap.transcript.trim().is_empty() };
+    let last_was_backup = snap.log.last().is_some_and(|entry| matches!(&entry.event, LogEvent::Backup { .. }));
 
     let (device_label, device_led, device_glow) = match hid::device_name() {
         Some(name) if name.contains("(USB)") => ("VibeMic · USB".to_string(), GREEN, 0x2fd67bcc),
@@ -787,14 +788,20 @@ pub(crate) fn overview(snap: &Snapshot, this: &mut Universal, cx: &mut Context<U
 
     let mut log_lines = div().flex().flex_col();
     for (index, entry) in snap.log.iter().rev().enumerate() {
-        let label = match (&entry.native, &entry.submit) {
-            (Some(native), _) => tf("Встроенная диктовка · {0}", &[native]),
-            (_, Some(submit)) => tf(
-                "Ввод · {0} · {1}",
-                &[&submit.app, &if submit.key == "cmdEnter" { "⌘Enter" } else { "Enter" }],
+        let (heading, label, copy) = match &entry.event {
+            LogEvent::Transcript(text) => (None, text.clone(), Some(text)),
+            LogEvent::Backup { app, result } => (
+                Some(tf("Копия Parakeet · {0}", &[app])),
+                match result { Ok(text) | Err(text) => text.clone() },
+                result.as_ref().ok(),
             ),
-            _ => entry.text.clone().unwrap_or_default(),
+            LogEvent::Submit(submit) => (
+                None,
+                tf("Ввод · {0} · {1}", &[&submit.app, &if submit.key == "cmdEnter" { "⌘Enter" } else { "Enter" }]),
+                None,
+            ),
         };
+        let show_copy_icon = heading.is_some() && copy.is_some();
         let mut row = div()
             .id(format!("log-{index}"))
             .flex()
@@ -813,15 +820,21 @@ pub(crate) fn overview(snap: &Snapshot, this: &mut Universal, cx: &mut Context<U
             )
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w(px(0.0))
                     .text_size(px(11.5))
                     .line_height(px(19.55))
                     .font_family(MONO)
-                    .text_color(rgb(if entry.text.is_some() { OLED_INK } else { OLED_DIM }))
+                    .text_color(rgb(if copy.is_some() { OLED_INK } else { OLED_DIM }))
+                    .when_some(heading, |line, heading| line.child(div().text_color(rgb(OLED_DIM)).child(heading)))
                     .child(label),
-            );
-        if let Some(text) = entry.text.clone() {
+            )
+            .when(show_copy_icon, |row| {
+                row.child(div().flex_none().pt(px(2.0)).child(icon_svg(COPY_ICON, 14.0, 1.7).text_color(rgb(OLED_DIM))))
+            });
+        if let Some(text) = copy.cloned() {
             row = row
                 .cursor_pointer()
                 .hover(|style| style.bg(rgba(0xffffff0f)))
@@ -874,7 +887,7 @@ pub(crate) fn overview(snap: &Snapshot, this: &mut Universal, cx: &mut Context<U
                 )),
         )
         .child(oled_status)
-        .children(if empty { Some(hint) } else { None })
+        .children((empty || (!snap.insert_mode && last_was_backup)).then_some(hint))
         .child(surface)
         .child(controls);
 
