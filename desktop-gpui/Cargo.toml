@@ -12,7 +12,8 @@ serde_json = "1"
 sha2 = "0.10"
 hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
-cpal = "0.15"
+# Upstream macOS stream teardown fix, before the CoreAudio binding migration.
+cpal = { git = "https://github.com/RustAudio/cpal.git", rev = "02b454c02cc42910192739db03de7b384f50b9cf" }
 arboard = "3"
 hidapi = "2"
 libc = "0.2"

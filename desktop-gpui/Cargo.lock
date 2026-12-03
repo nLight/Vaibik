@@ -1196,8 +1196,7 @@ dependencies = [
 [[package]]
 name = "cpal"
 version = "0.15.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "873dab07c8f743075e57f524c583985fbaf745602acbe916a01539364369a779"
+source = "git+https://github.com/RustAudio/cpal.git?rev=02b454c02cc42910192739db03de7b384f50b9cf#02b454c02cc42910192739db03de7b384f50b9cf"
 dependencies = [
  "alsa",
  "core-foundation-sys",
